@@ -1,0 +1,72 @@
+import Internal.Parser.{Cursor, InvalidSyntax, StartTag, EndTag, Content, Ignored, EndDocument}
+import Std.Map.{Map}
+
+## An element with literal qualified names and children in document order.
+pub type Element(name: String, attributes: Map[String, String], children: List[Node])
+
+pub enum Node {
+  Child(element: Element)
+  Text(value: String)
+}
+
+## Zero-based Unicode code point offset in the original string.
+pub error SyntaxError(message: String, offset: Int) derive Show
+
+fn add(parent: Element, node: Node) -> Element {
+  Element(children: [node, ..parent.children], ..parent)
+}
+
+fn attach(element: Element, parents: List[Element]) -> (List[Element], Option[Element]) {
+  parents match {
+    []               -> ([], Some(element))
+    [parent, ..more] -> ([add(parent, Child(element)), ..more], None)
+  }
+}
+
+# Each open element accumulates children in reverse until its closing tag.
+fn document(cursor: Cursor, stack: List[Element], root: Option[Element]) -> Element
+  fails SyntaxError | InvalidSyntax {
+  (event, position, rest) = Parser.next(cursor, outside_root: List.is_empty(stack))
+  event match {
+    EndDocument -> stack match {
+      [top, ..] -> fail SyntaxError("missing </#{top.name}>", position)
+      []        -> Option.or_fail(root, SyntaxError("missing root", position))
+    }
+    Ignored -> document(rest, stack, root)
+    Content(value) -> stack match {
+      []               -> fail SyntaxError("text outside root", position)
+      [top, ..parents] -> document(rest, [add(top, Text(value)), ..parents], root)
+    }
+    StartTag(key, attrs, empty) -> root match {
+      Some(_) -> fail SyntaxError("unexpected markup after root", position)
+      None -> {
+        element = Element(key, attrs, [])
+        if empty {
+          (open, result) = attach(element, stack)
+          document(rest, open, result)
+        } else {
+          document(rest, [element, ..stack], None)
+        }
+      }
+    }
+    EndTag(key, offset) -> stack match {
+      [] -> fail SyntaxError("unexpected </#{key}>", offset)
+      [top, ..] where key != top.name -> fail SyntaxError(
+        "expected </#{top.name}>, found </#{key}>",
+        offset,
+      )
+      [top, ..parents] -> {
+        element = Element(children: List.reverse(top.children), ..top)
+        (open, result) = attach(element, parents)
+        document(rest, open, result)
+      }
+    }
+  }
+}
+
+## Parse a decoded XML 1.0 string. DTDs are rejected and namespace prefixes are preserved.
+pub fn parse(source: String) -> Element fails SyntaxError {
+  document(Parser.start(source), [], None) escape {
+    InvalidSyntax(message, offset) -> fail SyntaxError(message, offset)
+  }
+}

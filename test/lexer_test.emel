@@ -1,0 +1,19 @@
+import Internal.Lexer.{Body, Tag, OpenTag, Name, Equals, Quoted, SelfClose, Eof}
+
+@test
+fn duplicate_attributes_are_separate_tokens() {
+  input = Lexer.start("<x a='1' a=\"2\"/>")
+  (open, start) = Lexer.next(input, Body)
+  assert open == OpenTag
+  end = List.fold(
+    [Name("x"), Name("a"), Equals, Quoted("1"), Name("a"), Equals, Quoted("2"), SelfClose],
+    start,
+    |cursor, expected| {
+      (token, rest) = Lexer.next(Lexer.skip_space(cursor), Tag)
+      assert token == expected
+      rest
+    },
+  )
+  (last, _) = Lexer.next(end, Body)
+  assert last == Eof
+}

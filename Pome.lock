@@ -1,0 +1,9 @@
+# Written by `emela pome`. Do not edit.
+version = 1
+
+[[pome]]
+path = "github.com/kanaru0928/regex-emela"
+version = "v0.1.0"
+commit = "1423044eb3fa153373c9856f1c5c4e0aee1db961"
+hash = "h1:23bC/EYHaxpWK4f9W0ZglFpstKg2jyIxj61IQmIsevY="
+manifest = "h1:O6KJnIr5wcKtCIuu+VhxVxlVlA8lOI2Gmb/MSbMT3fk="

@@ -1,0 +1,239 @@
+import RegexEmela.{Pattern}
+
+pub error LexError(message: String, offset: Int)
+
+pub enum Token {
+  OpenTag
+  OpenEndTag
+  OpenInstruction
+  Comment
+  Characters(value: String)
+  Name(value: String)
+  Equals
+  Quoted(value: String)
+  CloseTag
+  SelfClose
+  CloseInstruction
+  Eof
+} derive Eq, Show
+
+pub enum Context {
+  Body
+  Tag
+  Declaration
+}
+
+pub type Input(chars: List[String], offset: Int, name_pattern: Pattern)
+
+fn advance(input: Input, chars: List[String], count: Int) -> Input {
+  Input(chars:, offset: input.offset + count, ..input)
+}
+
+fn valid(n: Int) -> Bool {
+  (
+    n == 9
+      || n == 10
+      || n == 13
+      || (n >= 32 && n <= 0xD7FF)
+      || (n >= 0xE000 && n <= 0xFFFD)
+      || (n >= 0x10000 && n <= 0x10FFFF)
+  )
+}
+
+fn space(c: String) -> Bool {
+  c == " " || c == "\t" || c == "\n" || c == "\r"
+}
+
+pub fn skip_space(i: Input) -> Input {
+  i.chars match {
+    [c, ..tail] where space(c) -> skip_space(advance(i, tail, 1))
+    _                          -> i
+  }
+}
+
+fn digit(c: String) -> Bool {
+  c >= "0" && c <= "9"
+}
+
+fn compile(source: String) -> Pattern {
+  RegexEmela.compile(source) escape {
+    _ -> panic("invalid built-in XML pattern")
+  }
+}
+
+# XML 1.0 (Fifth Edition), NameStartChar and NameChar.
+fn name_pattern() -> Pattern {
+  first = String.concat(
+    [
+      ":A-Z_a-z\u{C0}-\u{D6}\u{D8}-\u{F6}\u{F8}-\u{2FF}",
+      "\u{370}-\u{37D}\u{37F}-\u{1FFF}\u{200C}-\u{200D}",
+      "\u{2070}-\u{218F}\u{2C00}-\u{2FEF}\u{3001}-\u{D7FF}",
+      "\u{F900}-\u{FDCF}\u{FDF0}-\u{FFFD}\u{10000}-\u{EFFFF}",
+    ],
+  )
+  extra = ".0-9\u{B7}\u{300}-\u{36F}\u{203F}-\u{2040}-"
+  compile("^[#{first}][#{first}#{extra}]*")
+}
+
+fn name(i: Input, acc: List[String]) -> (String, Input) fails LexError {
+  i.chars match {
+    [c, ..tail] where !(
+      space(c) || c == "/" || c == ">" || c == "=" || c == "?" || c == "\"" || c == "'" || c == "<"
+    ) -> name(advance(i, tail, 1), [c, ..acc])
+    _ -> {
+      length = List.length(acc)
+      start = i.offset - length
+      candidate = String.concat(List.reverse(acc))
+      RegexEmela.find(i.name_pattern, candidate) match {
+        Some(hit) where hit.end == length -> (candidate, i)
+        Some(hit) -> fail LexError("invalid XML name character", start + hit.end)
+        None      -> fail LexError("expected XML name", start)
+      }
+    }
+  }
+}
+
+fn numeric(i: Input, base: Int, value: Int) -> (String, Input) fails LexError {
+  i.chars match {
+    [";", ..tail] where valid(value) -> (
+      String.from_code_point(value) |> Option.or(""),
+      advance(i, tail, 1),
+    )
+    [c, ..tail] -> {
+      n = List.head(String.code_points(c)) |> Option.or(0)
+      d = c match {
+        _ where digit(c)             -> n - 48
+        _ where c >= "a" && c <= "f" -> n - 87
+        _ where c >= "A" && c <= "F" -> n - 55
+        _                            -> base
+      }
+      next = value * base + d
+      if d >= base || next > 0x10FFFF {
+        fail LexError("invalid character reference", i.offset)
+      } else {
+        numeric(advance(i, tail, 1), base, next)
+      }
+    }
+    [] -> fail LexError("unterminated character reference", i.offset)
+  }
+}
+
+fn reference(i: Input) -> (String, Input) fails LexError {
+  i.chars match {
+    ["#", "x", ..tail]           -> numeric(advance(i, tail, 2), 16, 0)
+    ["#", ..tail]                -> numeric(advance(i, tail, 1), 10, 0)
+    ["l", "t", ";", ..tail]      -> ("<", advance(i, tail, 3))
+    ["g", "t", ";", ..tail]      -> (">", advance(i, tail, 3))
+    ["a", "m", "p", ";", ..tail] -> ("&", advance(i, tail, 4))
+    ["a", "p", "o", "s", ";", ..tail] -> ("'", advance(i, tail, 5))
+    ["q", "u", "o", "t", ";", ..tail] -> ("\"", advance(i, tail, 5))
+    _                            -> fail LexError("unknown or malformed reference", i.offset - 1)
+  }
+}
+
+enum Mode {
+  Content
+  Attribute(quote: String)
+  Cdata
+  Literal(quote: String)
+}
+
+fn read_text(i: Input, mode: Mode, acc: List[String]) -> (String, Input) fails LexError {
+  (part, rest) = i.chars match {
+    ["\r", "\n", ..tail] -> ("\n", advance(i, tail, 2))
+    ["\r", ..tail]       -> ("\n", advance(i, tail, 1))
+    [c, ..tail]          -> (c, advance(i, tail, 1))
+    [] -> mode match {
+      Content -> ("", i)
+      _       -> fail LexError("unexpected end of input", i.offset)
+    }
+  }
+  (value, next) = (mode, i.chars) match {
+    (Cdata, ["]", "]", ">", ..tail])    -> ("", advance(i, tail, 3))
+    (Cdata, _)                          -> (part, rest)
+    (Literal(q), _) where part == q     -> ("", rest)
+    (Literal(_), _)                     -> (part, rest)
+    (Content, ["]", "]", ">", ..])      -> fail LexError("unexpected ]]> in text", i.offset)
+    (Content, ["<", ..])                -> ("", i)
+    (Attribute(q), _) where part == q   -> ("", rest)
+    (Attribute(_), ["<", ..])           -> fail LexError("unexpected < in attribute", i.offset)
+    (Attribute(_), _) where space(part) -> (" ", rest)
+    (_, ["&", ..])                      -> reference(rest)
+    _                                   -> (part, rest)
+  }
+  if value == "" {
+    (String.concat(List.reverse(acc)), next)
+  } else {
+    read_text(next, mode, [value, ..acc])
+  }
+}
+
+fn discard(i: Input, comment: Bool) -> Input fails LexError {
+  i.chars match {
+    ["-", "-", ">", ..tail] where comment -> advance(i, tail, 3)
+    ["-", "-", ..] where comment -> fail LexError("unexpected -- in comment", i.offset)
+    ["?", ">", ..tail] where !comment -> advance(i, tail, 2)
+    [_, ..tail] -> discard(advance(i, tail, 1), comment)
+    []          -> fail LexError("unterminated comment or processing instruction", i.offset)
+  }
+}
+
+pub fn start(source: String) -> Input fails LexError {
+  points = String.code_points(source)
+  List.find_index(points, |n| !valid(n)) match {
+    Some(offset) -> fail LexError("invalid XML character", offset)
+    None -> {
+      pattern = name_pattern()
+      points match {
+        [0xFEFF, ..tail] -> Input(List.filter_map(tail, String.from_code_point), 1, pattern)
+        _                -> Input(List.filter_map(points, String.from_code_point), 0, pattern)
+      }
+    }
+  }
+}
+
+pub fn instruction_data(i: Input) -> Input fails LexError {
+  discard(i, False)
+}
+
+pub fn next(i: Input, context: Context) -> (Token, Input) fails LexError {
+  (context, i.chars) match {
+    (_, [])                    -> (Eof, i)
+    (Body, ["<", "!", "-", "-", ..tail]) -> (Comment, discard(advance(i, tail, 4), True))
+    (Body, ["<", "?", ..tail]) -> (OpenInstruction, advance(i, tail, 2))
+    (Body, ["<", "!", "[", "C", "D", "A", "T", "A", "[", ..tail]) -> {
+      (value, rest) = read_text(advance(i, tail, 9), Cdata, [])
+      (Characters(value), rest)
+    }
+    (Body, ["<", "!", ..])     -> fail LexError("unsupported declaration or DTD", i.offset)
+    (Body, ["<", "/", ..tail]) -> (OpenEndTag, advance(i, tail, 2))
+    (Body, ["<", ..tail])      -> (OpenTag, advance(i, tail, 1))
+    (Body, _) -> {
+      (value, rest) = read_text(i, Content, [])
+      (Characters(value), rest)
+    }
+    (_, [">", ..tail])         -> (CloseTag, advance(i, tail, 1))
+    (_, ["/", ">", ..tail])    -> (SelfClose, advance(i, tail, 2))
+    (_, ["?", ">", ..tail])    -> (CloseInstruction, advance(i, tail, 2))
+    (_, ["=", ..tail])         -> (Equals, advance(i, tail, 1))
+    (_, [q, ..tail]) where q == "'" || q == "\"" -> {
+      mode = context match {
+        Declaration -> Literal(q)
+        _           -> Attribute(q)
+      }
+      (value, rest) = read_text(advance(i, tail, 1), mode, [])
+      (Quoted(value), rest)
+    }
+    _ -> {
+      (key, rest) = name(i, [])
+      (Name(key), rest)
+    }
+  }
+}
+
+pub fn declaration_open(i: Input) -> Option[Input] {
+  i.chars match {
+    ["<", "?", "x", "m", "l", c, ..tail] where space(c) -> Some(advance(i, [c, ..tail], 5))
+    _                                                   -> None
+  }
+}

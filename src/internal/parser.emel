@@ -1,0 +1,163 @@
+import Internal.Lexer.{
+  Input,
+  LexError,
+  Context,
+  Body,
+  Tag,
+  Declaration,
+  OpenTag,
+  OpenEndTag,
+  OpenInstruction,
+  Comment,
+  Characters,
+  Name,
+  Equals,
+  Quoted,
+  CloseTag,
+  SelfClose,
+  CloseInstruction,
+  Eof,
+}
+import Std.Map.{Map}
+import RegexEmela
+
+pub error InvalidSyntax(message: String, offset: Int)
+
+pub enum Event {
+  StartTag(name: String, attributes: Map[String, String], empty: Bool)
+  EndTag(name: String, name_offset: Int)
+  Content(value: String)
+  Ignored
+  EndDocument
+}
+
+fn name(i: Input) -> (String, Input) fails LexError | InvalidSyntax {
+  Lexer.next(i, Tag) match {
+    (Name(key), rest) -> (key, rest)
+    _                 -> fail InvalidSyntax("expected XML name", i.offset)
+  }
+}
+
+fn value(i: Input, context: Context) -> (String, Input) fails LexError | InvalidSyntax {
+  equals = Lexer.skip_space(i)
+  start = Lexer.next(equals, context) match {
+    (Equals, rest) -> Lexer.skip_space(rest)
+    _              -> fail InvalidSyntax("expected =", equals.offset)
+  }
+  Lexer.next(start, context) match {
+    (Quoted(text), rest) -> (text, rest)
+    _                    -> fail InvalidSyntax("expected quoted value", start.offset)
+  }
+}
+
+fn attributes(i: Input, key: String, attrs: Map[String, String]) -> (Event, Input)
+  fails LexError | InvalidSyntax {
+  start = Lexer.skip_space(i)
+  Lexer.next(start, Tag) match {
+    (CloseTag, rest)  -> (StartTag(key, attrs, False), rest)
+    (SelfClose, rest) -> (StartTag(key, attrs, True), rest)
+    (Name(attr), after) where start.offset > i.offset -> {
+      if Map.contains(attrs, attr) {
+        fail InvalidSyntax("duplicate attribute #{attr}", start.offset)
+      } else {
+        (text, rest) = value(after, Tag)
+        attributes(rest, key, Map.insert(attrs, attr, text))
+      }
+    }
+    _                 -> fail InvalidSyntax("expected attribute or end of tag", start.offset)
+  }
+}
+
+fn encoding(text: String) -> Bool {
+  pattern = RegexEmela.compile("[A-Za-z][A-Za-z0-9._-]*") escape {
+    _ -> panic("invalid built-in encoding pattern")
+  }
+  RegexEmela.full_match(pattern, text)
+}
+
+enum Stage {
+  NeedVersion
+  AfterVersion
+  AfterEncoding
+  AfterStandalone
+}
+
+fn declaration(i: Input, stage: Stage) -> Input fails LexError | InvalidSyntax {
+  start = Lexer.skip_space(i)
+  (stage, Lexer.next(start, Declaration)) match {
+    (NeedVersion, (CloseInstruction, _)) -> fail InvalidSyntax("expected XML version", start.offset)
+    (_, (CloseInstruction, rest)) -> rest
+    (_, (Name(key), after)) where start.offset > i.offset -> {
+      (text, rest) = value(after, Declaration)
+      next_stage = (stage, key, text) match {
+        (NeedVersion, "version", "1.0") -> AfterVersion
+        (AfterVersion, "encoding", _) where encoding(text) -> AfterEncoding
+        (AfterVersion, "standalone", _) where text == "yes" || text == "no" -> AfterStandalone
+        (AfterEncoding, "standalone", _) where text == "yes" || text == "no" -> AfterStandalone
+        _ -> fail InvalidSyntax("invalid XML 1.0 declaration", start.offset)
+      }
+      declaration(rest, next_stage)
+    }
+    _ -> fail InvalidSyntax("expected declaration field or ?>", start.offset)
+  }
+}
+
+fn instruction(i: Input) -> Input fails LexError | InvalidSyntax {
+  (target, after) = name(i)
+  if String.to_ascii_lowercase(target) == "xml" {
+    fail InvalidSyntax("reserved processing instruction target", i.offset)
+  } else if Lexer.skip_space(after).offset > after.offset {
+    Lexer.instruction_data(after)
+  } else {
+    Lexer.next(after, Tag) match {
+      (CloseInstruction, rest) -> rest
+      _                        -> fail InvalidSyntax("invalid processing instruction", after.offset)
+    }
+  }
+}
+
+fn initialize(source: String) -> Input fails LexError | InvalidSyntax {
+  input = Lexer.start(source)
+  Lexer.declaration_open(input) match {
+    Some(after) -> declaration(after, NeedVersion)
+    None        -> input
+  }
+}
+
+fn event(i: Input) -> (Event, Input) fails LexError | InvalidSyntax {
+  Lexer.next(i, Body) match {
+    (OpenTag, start) -> {
+      (key, after) = name(start)
+      attributes(after, key, Map.empty())
+    }
+    (OpenEndTag, start) -> {
+      (key, after) = name(start)
+      end = Lexer.skip_space(after)
+      Lexer.next(end, Tag) match {
+        (CloseTag, rest) -> (EndTag(key, start.offset), rest)
+        _                -> fail InvalidSyntax("expected >", end.offset)
+      }
+    }
+    (OpenInstruction, start) -> (Ignored, instruction(start))
+    (Comment, rest)          -> (Ignored, rest)
+    (Characters(text), rest) -> (Content(text), rest)
+    (Eof, rest)              -> (EndDocument, rest)
+    _                        -> fail InvalidSyntax("unexpected token outside tag", i.offset)
+  }
+}
+
+pub opaque type Cursor(input: Input)
+
+pub fn start(source: String) -> Cursor fails InvalidSyntax {
+  Cursor(initialize(source)) escape {
+    LexError(message, offset) -> fail InvalidSyntax(message, offset)
+  }
+}
+
+pub fn next(cursor: Cursor, outside_root: Bool) -> (Event, Int, Cursor) fails InvalidSyntax {
+  input = if outside_root { Lexer.skip_space(cursor.input) } else { cursor.input }
+  (item, rest) = event(input) escape {
+    LexError(message, offset) -> fail InvalidSyntax(message, offset)
+  }
+  (item, input.offset, Cursor(rest))
+}
