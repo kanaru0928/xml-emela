@@ -1,0 +1,119 @@
+import Lib.{Child, Text, SyntaxError}
+import Std.Map
+
+@test
+fn mixed_content() {
+  root = Lib.parse("<本 xmlns:p='urn:test'>前<p:章 id = \"42\">本文</p:章>後<br/></本>")
+  assert root.name == "本"
+  assert Map.get(root.attributes, "xmlns:p") == Some("urn:test")
+  root.children match {
+    [Text("前"), Child(chapter), Text("後"), Child(br)] -> {
+      assert chapter.name == "p:章"
+      assert Map.get(chapter.attributes, "id") == Some("42")
+      assert br.name == "br"
+      assert List.is_empty(br.children)
+      assert text(chapter.children) == "本文"
+    }
+    _ -> panic("unexpected children")
+  }
+}
+
+fn text(nodes: List[Lib.Node]) -> String {
+  nodes.map(
+    |node| node match {
+      Text(value) -> value
+      Child(_)    -> panic("unexpected element")
+    },
+  ) |> String.concat
+}
+
+@test
+fn references_and_whitespace() {
+  root = Lib.parse("<x a='\t\r\n&#10;&quot;&apos;'>&amp;lt;&lt;&gt;&#65;&#x1F600;\r\n\r</x>")
+  assert Map.get(root.attributes, "a") == Some("  \n\"'")
+  assert text(root.children) == "&lt;<>A😀\n\n"
+}
+
+@test
+fn prolog_and_cdata() {
+  bom = String.from_code_point(0xFEFF) |> Option.or("")
+  root = Lib.parse(
+    "#{bom}<?xml version='1.0' encoding='UTF-8' standalone='no'?>\n<!--before--><?xml-stylesheet href='a'?><x> a<!--skip--><![CDATA[<&amp;\r]]><?pi?>b </x><!--end-->",
+  )
+  assert text(root.children) == " a<&amp;\nb "
+}
+
+fn error_offset(source: String) -> Int {
+  {
+    _ = Lib.parse(source)
+    -1
+  } escape {
+    SyntaxError(_, offset) -> offset
+  }
+}
+
+@test
+fn malformed_documents() {
+  List.each(
+    [
+      "",
+      "  ",
+      "<a>",
+      "<a></b>",
+      "<a/><b/>",
+      "x<a/>",
+      "<a/>x",
+      "<1/>",
+      "</x>",
+      "<x a/>",
+      "<a x='1'x='2'/>",
+      "<a x='1' x='2'/>",
+      "<a x=1/>",
+      "<a x='<'/>",
+      "<a>&unknown;</a>",
+      "<a>&amp</a>",
+      "<a>&#;</a>",
+      "<a>&#xD800;</a>",
+      "<a>&#0;</a>",
+      "<a>&#999999999999;</a>",
+      "<a>]]></a>",
+      "<a><![CDATA[</a>",
+      "<!--a--b--><a/>",
+      "<a/><!--",
+      "<a><?pi</a>",
+      "<?XML?><a/>",
+      "<?xml?><x/>",
+      " <?xml version='1.0'?><x/>",
+      "<?xml version='1.0' encoding='1'?><x/>",
+      "<!DOCTYPE a><a/>",
+      "<!DOCTYPE a [<!ENTITY x SYSTEM 'file:///missing'>]><a>&x;</a>",
+    ],
+    |source| {
+      assert error_offset(source) >= 0
+    },
+  )
+}
+
+@test
+fn offsets_count_code_points() {
+  assert error_offset("<本>😀</x>") == 6
+  control = String.from_code_point(1) |> Option.or("")
+  assert error_offset("<a>#{control}</a>") == 3
+}
+
+@test
+fn deep_tree() {
+  levels = List.range(0, 5000)
+  start = String.concat(levels.map(|_| "<x>"))
+  end = String.concat(levels.map(|_| "</x>"))
+  root = Lib.parse("#{start}<leaf/>#{end}")
+  leaf = List.fold(
+    levels,
+    root,
+    |parent, _| parent.children match {
+      [Child(child)] -> child
+      _              -> panic("expected one child")
+    },
+  )
+  assert leaf.name == "leaf"
+}

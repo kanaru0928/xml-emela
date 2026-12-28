@@ -1,0 +1,342 @@
+import Std.Map.{Map}
+
+## An element with literal qualified names and children in document order.
+pub type Element(name: String, attributes: Map[String, String], children: List[Node])
+
+pub enum Node {
+  Child(element: Element)
+  Text(value: String)
+}
+
+## Zero-based Unicode code point offset in the original string.
+pub error SyntaxError(message: String, offset: Int) derive Show
+
+type Input(chars: List[String], offset: Int)
+
+fn advance(input: Input, chars: List[String], count: Int) -> Input {
+  Input(chars:, offset: input.offset + count)
+}
+
+fn valid(n: Int) -> Bool {
+  (
+    n == 9
+      || n == 10
+      || n == 13
+      || (n >= 32 && n <= 0xD7FF)
+      || (n >= 0xE000 && n <= 0xFFFD)
+      || (n >= 0x10000 && n <= 0x10FFFF)
+  )
+}
+
+fn space(c: String) -> Bool {
+  c == " " || c == "\t" || c == "\n" || c == "\r"
+}
+
+fn skip(i: Input) -> Input {
+  i.chars match {
+    [c, ..tail] where space(c) -> skip(advance(i, tail, 1))
+    _                          -> i
+  }
+}
+
+fn letter(c: String) -> Bool {
+  (c >= "a" && c <= "z") || (c >= "A" && c <= "Z")
+}
+
+fn digit(c: String) -> Bool {
+  c >= "0" && c <= "9"
+}
+
+# XML 1.0 (Fifth Edition), productions 4 and 4a.
+fn name_char(c: String, first: Bool) -> Bool {
+  if letter(c) || c == "_" || c == ":" {
+    True
+  } else {
+    n = List.head(String.code_points(c)) |> Option.or(0)
+    (
+      (n >= 0xC0 && n <= 0xD6)
+        || (n >= 0xD8 && n <= 0xF6)
+        || (n >= 0xF8 && n <= 0x2FF)
+        || (n >= 0x370 && n <= 0x37D)
+        || (n >= 0x37F && n <= 0x1FFF)
+        || (n >= 0x200C && n <= 0x200D)
+        || (n >= 0x2070 && n <= 0x218F)
+        || (n >= 0x2C00 && n <= 0x2FEF)
+        || (n >= 0x3001 && n <= 0xD7FF)
+        || (n >= 0xF900 && n <= 0xFDCF)
+        || (n >= 0xFDF0 && n <= 0xFFFD)
+        || (n >= 0x10000 && n <= 0xEFFFF)
+        || (!first
+          && (
+            digit(c)
+              || c == "-"
+              || c == "."
+              || n == 0xB7
+              || (n >= 0x300 && n <= 0x36F)
+              || (n >= 0x203F && n <= 0x2040)
+          ))
+    )
+  }
+}
+
+fn name(i: Input, acc: List[String]) -> (String, Input) fails SyntaxError {
+  i.chars match {
+    [c, ..tail] where name_char(c, List.is_empty(acc)) -> name(advance(i, tail, 1), [c, ..acc])
+    _ where List.is_empty(acc) -> fail SyntaxError("expected XML name", i.offset)
+    _                          -> (String.concat(List.reverse(acc)), i)
+  }
+}
+
+fn numeric(i: Input, base: Int, value: Int) -> (String, Input) fails SyntaxError {
+  i.chars match {
+    [";", ..tail] where valid(value) -> (
+      String.from_code_point(value) |> Option.or(""),
+      advance(i, tail, 1),
+    )
+    [c, ..tail] -> {
+      n = List.head(String.code_points(c)) |> Option.or(0)
+      d = c match {
+        _ where digit(c)             -> n - 48
+        _ where c >= "a" && c <= "f" -> n - 87
+        _ where c >= "A" && c <= "F" -> n - 55
+        _                            -> base
+      }
+      next = value * base + d
+      if d >= base || next > 0x10FFFF {
+        fail SyntaxError("invalid character reference", i.offset)
+      } else {
+        numeric(advance(i, tail, 1), base, next)
+      }
+    }
+    [] -> fail SyntaxError("unterminated character reference", i.offset)
+  }
+}
+
+fn reference(i: Input) -> (String, Input) fails SyntaxError {
+  i.chars match {
+    ["#", "x", ..tail]           -> numeric(advance(i, tail, 2), 16, 0)
+    ["#", ..tail]                -> numeric(advance(i, tail, 1), 10, 0)
+    ["l", "t", ";", ..tail]      -> ("<", advance(i, tail, 3))
+    ["g", "t", ";", ..tail]      -> (">", advance(i, tail, 3))
+    ["a", "m", "p", ";", ..tail] -> ("&", advance(i, tail, 4))
+    ["a", "p", "o", "s", ";", ..tail] -> ("'", advance(i, tail, 5))
+    ["q", "u", "o", "t", ";", ..tail] -> ("\"", advance(i, tail, 5))
+    _                            -> fail SyntaxError("unknown or malformed reference", i.offset - 1)
+  }
+}
+
+enum Mode {
+  Content
+  Attribute(quote: String)
+  Cdata
+  Literal(quote: String)
+}
+
+fn read_text(i: Input, mode: Mode, acc: List[String]) -> (String, Input) fails SyntaxError {
+  (part, rest) = i.chars match {
+    ["\r", "\n", ..tail] -> ("\n", advance(i, tail, 2))
+    ["\r", ..tail]       -> ("\n", advance(i, tail, 1))
+    [c, ..tail]          -> (c, advance(i, tail, 1))
+    []                   -> fail SyntaxError("unexpected end of input", i.offset)
+  }
+  (value, next) = (mode, i.chars) match {
+    (Cdata, ["]", "]", ">", ..tail])    -> ("", advance(i, tail, 3))
+    (Cdata, _)                          -> (part, rest)
+    (Literal(q), _) where part == q     -> ("", rest)
+    (Literal(_), _)                     -> (part, rest)
+    (Content, ["]", "]", ">", ..])      -> fail SyntaxError("unexpected ]]> in text", i.offset)
+    (Content, ["<", ..])                -> ("", i)
+    (Attribute(q), _) where part == q   -> ("", rest)
+    (Attribute(_), ["<", ..])           -> fail SyntaxError("unexpected < in attribute", i.offset)
+    (Attribute(_), _) where space(part) -> (" ", rest)
+    (_, ["&", ..])                      -> reference(rest)
+    _                                   -> (part, rest)
+  }
+  if value == "" {
+    (String.concat(List.reverse(acc)), next)
+  } else {
+    read_text(next, mode, [value, ..acc])
+  }
+}
+
+fn quoted(i: Input, declaration: Bool) -> (String, Input) fails SyntaxError {
+  equals = skip(i)
+  start = equals.chars match {
+    ["=", ..tail] -> skip(advance(equals, tail, 1))
+    _             -> fail SyntaxError("expected =", equals.offset)
+  }
+  start.chars match {
+    [q, ..tail] where q == "'" || q == "\"" -> read_text(
+      advance(start, tail, 1),
+      if declaration { Literal(q) } else { Attribute(q) },
+      [],
+    )
+    _ -> fail SyntaxError("expected quoted value", start.offset)
+  }
+}
+
+fn encoding(value: String) -> Bool {
+  String.code_points(value).filter_map(String.from_code_point) match {
+    [c, ..tail] where letter(c) -> List.all(
+      tail,
+      |x| letter(x) || digit(x) || x == "." || x == "_" || x == "-",
+    )
+    _ -> False
+  }
+}
+
+fn declaration(i: Input, stage: Int) -> Input fails SyntaxError {
+  start = skip(i)
+  start.chars match {
+    ["?", ">", ..tail] where stage > 0 -> advance(start, tail, 2)
+    _ where start.offset == i.offset -> fail SyntaxError(
+      "expected whitespace in XML declaration",
+      i.offset,
+    )
+    _ -> {
+      (key, after) = name(start, [])
+      (value, rest) = quoted(after, True)
+      next = key match {
+        "version" where stage == 0 && value == "1.0" -> 1
+        "encoding" where stage == 1 && encoding(value) -> 2
+        "standalone" where (stage == 1 || stage == 2) && (value == "yes" || value == "no") -> 3
+        _ -> fail SyntaxError("invalid XML 1.0 declaration", start.offset)
+      }
+      declaration(rest, next)
+    }
+  }
+}
+
+fn discard(i: Input, comment: Bool) -> Input fails SyntaxError {
+  i.chars match {
+    ["-", "-", ">", ..tail] where comment -> advance(i, tail, 3)
+    ["-", "-", ..] where comment -> fail SyntaxError("unexpected -- in comment", i.offset)
+    ["?", ">", ..tail] where !comment -> advance(i, tail, 2)
+    [_, ..tail] -> discard(advance(i, tail, 1), comment)
+    []          -> fail SyntaxError("unterminated comment or processing instruction", i.offset)
+  }
+}
+
+fn instruction(i: Input) -> Input fails SyntaxError {
+  (target, rest) = name(i, [])
+  if String.to_ascii_lowercase(target) == "xml" {
+    fail SyntaxError("reserved processing instruction target", i.offset)
+  } else {
+    rest.chars match {
+      ["?", ">", ..tail]     -> advance(rest, tail, 2)
+      [c, ..] where space(c) -> discard(rest, False)
+      _                      -> fail SyntaxError("invalid processing instruction", rest.offset)
+    }
+  }
+}
+
+fn attributes(i: Input, attrs: Map[String, String]) -> (Map[String, String], Bool, Input)
+  fails SyntaxError {
+  start = skip(i)
+  start.chars match {
+    [">", ..tail]      -> (attrs, False, advance(start, tail, 1))
+    ["/", ">", ..tail] -> (attrs, True, advance(start, tail, 2))
+    _ where i.offset == start.offset -> fail SyntaxError(
+      "expected whitespace or end of tag",
+      i.offset,
+    )
+    _ -> {
+      (key, after) = name(start, [])
+      if Map.contains(attrs, key) {
+        fail SyntaxError("duplicate attribute #{key}", start.offset)
+      } else {
+        (value, rest) = quoted(after, False)
+        attributes(rest, Map.insert(attrs, key, value))
+      }
+    }
+  }
+}
+
+fn close(i: Input, expected: String) -> Input fails SyntaxError {
+  (key, after) = name(i, [])
+  end = skip(after)
+  end.chars match {
+    _ where key != expected -> fail SyntaxError(
+      "expected </#{expected}>, found </#{key}>",
+      i.offset,
+    )
+    [">", ..tail] -> advance(end, tail, 1)
+    _             -> fail SyntaxError("expected >", end.offset)
+  }
+}
+
+fn add(parent: Element, node: Node) -> Element {
+  Element(children: [node, ..parent.children], ..parent)
+}
+
+# Each open element accumulates children in reverse until its closing tag.
+fn document(input: Input, stack: List[Element], root: Option[Element]) -> Element
+  fails SyntaxError {
+  i = if List.is_empty(stack) { skip(input) } else { input }
+  (rest, open, result) = (i.chars, stack) match {
+    ([], [top, ..])         -> fail SyntaxError("missing </#{top.name}>", i.offset)
+    ([], [])                -> (i, [], root)
+    (["<", "!", "-", "-", ..tail], _) -> (discard(advance(i, tail, 4), True), stack, root)
+    (["<", "?", ..tail], _) -> (instruction(advance(i, tail, 2)), stack, root)
+    (["<", "!", "[", "C", "D", "A", "T", "A", "[", ..tail], [top, ..parents]) -> {
+      (value, after) = read_text(advance(i, tail, 9), Cdata, [])
+      (after, [add(top, Text(value)), ..parents], root)
+    }
+    (["<", "!", ..], _)     -> fail SyntaxError("unsupported declaration or DTD", i.offset)
+    (["<", "/", ..tail], [top, ..parents]) -> {
+      after = close(advance(i, tail, 2), top.name)
+      element = Element(children: List.reverse(top.children), ..top)
+      parents match {
+        []               -> (after, [], Some(element))
+        [parent, ..more] -> (after, [add(parent, Child(element)), ..more], root)
+      }
+    }
+    (["<", ..tail], _) -> {
+      root match {
+        Some(_) -> fail SyntaxError("unexpected markup after root", i.offset)
+        None -> {
+          (key, start) = name(advance(i, tail, 1), [])
+          (attrs, empty, after) = attributes(start, Map.empty())
+          element = Element(key, attrs, [])
+          (empty, stack) match {
+            (True, [])               -> (after, [], Some(element))
+            (True, [top, ..parents]) -> (after, [add(top, Child(element)), ..parents], root)
+            (False, _)               -> (after, [element, ..stack], root)
+          }
+        }
+      }
+    }
+    (_, [top, ..parents]) -> {
+      (value, after) = read_text(i, Content, [])
+      (after, [add(top, Text(value)), ..parents], root)
+    }
+    _                       -> fail SyntaxError("text outside root", i.offset)
+  }
+  if List.is_empty(i.chars) {
+    Option.or_fail(result, SyntaxError("missing root", i.offset))
+  } else {
+    document(rest, open, result)
+  }
+}
+
+## Parse a decoded XML 1.0 string. DTDs are rejected and namespace prefixes are preserved.
+pub fn parse(source: String) -> Element fails SyntaxError {
+  points = String.code_points(source)
+  List.find_index(points, |n| !valid(n)) match {
+    Some(offset) -> fail SyntaxError("invalid XML character", offset)
+    None -> {
+      input = points match {
+        [0xFEFF, ..tail] -> Input(List.filter_map(tail, String.from_code_point), 1)
+        _                -> Input(List.filter_map(points, String.from_code_point), 0)
+      }
+      start = input.chars match {
+        ["<", "?", "x", "m", "l", c, ..tail] where space(c) -> declaration(
+          advance(input, [c, ..tail], 5),
+          0,
+        )
+        _ -> input
+      }
+      document(start, [], None)
+    }
+  }
+}

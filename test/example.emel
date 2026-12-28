@@ -1,0 +1,13 @@
+import Lib.{Child, Text}
+import Std.Map
+
+@test
+fn read_message() {
+  root = Lib.parse("<p lang='en'>Hello <b>XML</b>!</p>")
+  assert root.name == "p"
+  assert Map.get(root.attributes, "lang") == Some("en")
+  root.children match {
+    [Text("Hello "), Child(element), Text("!")] -> assert element.name == "b"
+    _                                           -> panic("unexpected message")
+  }
+}
