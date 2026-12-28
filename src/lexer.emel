@@ -1,0 +1,303 @@
+import Std.Map.{Map}
+
+pub error LexError(message: String, offset: Int)
+
+pub enum Token {
+  StartTag(name: String, attributes: Map[String, String], empty: Bool)
+  EndTag(name: String, name_offset: Int)
+  Characters(value: String)
+  Ignored
+  Eof
+}
+
+pub type Input(chars: List[String], offset: Int)
+
+fn advance(input: Input, chars: List[String], count: Int) -> Input {
+  Input(chars:, offset: input.offset + count)
+}
+
+fn valid(n: Int) -> Bool {
+  (
+    n == 9
+      || n == 10
+      || n == 13
+      || (n >= 32 && n <= 0xD7FF)
+      || (n >= 0xE000 && n <= 0xFFFD)
+      || (n >= 0x10000 && n <= 0x10FFFF)
+  )
+}
+
+fn space(c: String) -> Bool {
+  c == " " || c == "\t" || c == "\n" || c == "\r"
+}
+
+pub fn skip_space(i: Input) -> Input {
+  i.chars match {
+    [c, ..tail] where space(c) -> skip_space(advance(i, tail, 1))
+    _                          -> i
+  }
+}
+
+fn letter(c: String) -> Bool {
+  (c >= "a" && c <= "z") || (c >= "A" && c <= "Z")
+}
+
+fn digit(c: String) -> Bool {
+  c >= "0" && c <= "9"
+}
+
+# XML 1.0 (Fifth Edition), productions 4 and 4a.
+fn name_char(c: String, first: Bool) -> Bool {
+  if letter(c) || c == "_" || c == ":" {
+    True
+  } else {
+    n = List.head(String.code_points(c)) |> Option.or(0)
+    (
+      (n >= 0xC0 && n <= 0xD6)
+        || (n >= 0xD8 && n <= 0xF6)
+        || (n >= 0xF8 && n <= 0x2FF)
+        || (n >= 0x370 && n <= 0x37D)
+        || (n >= 0x37F && n <= 0x1FFF)
+        || (n >= 0x200C && n <= 0x200D)
+        || (n >= 0x2070 && n <= 0x218F)
+        || (n >= 0x2C00 && n <= 0x2FEF)
+        || (n >= 0x3001 && n <= 0xD7FF)
+        || (n >= 0xF900 && n <= 0xFDCF)
+        || (n >= 0xFDF0 && n <= 0xFFFD)
+        || (n >= 0x10000 && n <= 0xEFFFF)
+        || (!first
+          && (
+            digit(c)
+              || c == "-"
+              || c == "."
+              || n == 0xB7
+              || (n >= 0x300 && n <= 0x36F)
+              || (n >= 0x203F && n <= 0x2040)
+          ))
+    )
+  }
+}
+
+fn name(i: Input, acc: List[String]) -> (String, Input) fails LexError {
+  i.chars match {
+    [c, ..tail] where name_char(c, List.is_empty(acc)) -> name(advance(i, tail, 1), [c, ..acc])
+    _ where List.is_empty(acc) -> fail LexError("expected XML name", i.offset)
+    _                          -> (String.concat(List.reverse(acc)), i)
+  }
+}
+
+fn numeric(i: Input, base: Int, value: Int) -> (String, Input) fails LexError {
+  i.chars match {
+    [";", ..tail] where valid(value) -> (
+      String.from_code_point(value) |> Option.or(""),
+      advance(i, tail, 1),
+    )
+    [c, ..tail] -> {
+      n = List.head(String.code_points(c)) |> Option.or(0)
+      d = c match {
+        _ where digit(c)             -> n - 48
+        _ where c >= "a" && c <= "f" -> n - 87
+        _ where c >= "A" && c <= "F" -> n - 55
+        _                            -> base
+      }
+      next = value * base + d
+      if d >= base || next > 0x10FFFF {
+        fail LexError("invalid character reference", i.offset)
+      } else {
+        numeric(advance(i, tail, 1), base, next)
+      }
+    }
+    [] -> fail LexError("unterminated character reference", i.offset)
+  }
+}
+
+fn reference(i: Input) -> (String, Input) fails LexError {
+  i.chars match {
+    ["#", "x", ..tail]           -> numeric(advance(i, tail, 2), 16, 0)
+    ["#", ..tail]                -> numeric(advance(i, tail, 1), 10, 0)
+    ["l", "t", ";", ..tail]      -> ("<", advance(i, tail, 3))
+    ["g", "t", ";", ..tail]      -> (">", advance(i, tail, 3))
+    ["a", "m", "p", ";", ..tail] -> ("&", advance(i, tail, 4))
+    ["a", "p", "o", "s", ";", ..tail] -> ("'", advance(i, tail, 5))
+    ["q", "u", "o", "t", ";", ..tail] -> ("\"", advance(i, tail, 5))
+    _                            -> fail LexError("unknown or malformed reference", i.offset - 1)
+  }
+}
+
+enum Mode {
+  Content
+  Attribute(quote: String)
+  Cdata
+  Literal(quote: String)
+}
+
+fn read_text(i: Input, mode: Mode, acc: List[String]) -> (String, Input) fails LexError {
+  (part, rest) = i.chars match {
+    ["\r", "\n", ..tail] -> ("\n", advance(i, tail, 2))
+    ["\r", ..tail]       -> ("\n", advance(i, tail, 1))
+    [c, ..tail]          -> (c, advance(i, tail, 1))
+    [] -> mode match {
+      Content -> ("", i)
+      _       -> fail LexError("unexpected end of input", i.offset)
+    }
+  }
+  (value, next) = (mode, i.chars) match {
+    (Cdata, ["]", "]", ">", ..tail])    -> ("", advance(i, tail, 3))
+    (Cdata, _)                          -> (part, rest)
+    (Literal(q), _) where part == q     -> ("", rest)
+    (Literal(_), _)                     -> (part, rest)
+    (Content, ["]", "]", ">", ..])      -> fail LexError("unexpected ]]> in text", i.offset)
+    (Content, ["<", ..])                -> ("", i)
+    (Attribute(q), _) where part == q   -> ("", rest)
+    (Attribute(_), ["<", ..])           -> fail LexError("unexpected < in attribute", i.offset)
+    (Attribute(_), _) where space(part) -> (" ", rest)
+    (_, ["&", ..])                      -> reference(rest)
+    _                                   -> (part, rest)
+  }
+  if value == "" {
+    (String.concat(List.reverse(acc)), next)
+  } else {
+    read_text(next, mode, [value, ..acc])
+  }
+}
+
+fn quoted(i: Input, declaration: Bool) -> (String, Input) fails LexError {
+  equals = skip_space(i)
+  start = equals.chars match {
+    ["=", ..tail] -> skip_space(advance(equals, tail, 1))
+    _             -> fail LexError("expected =", equals.offset)
+  }
+  start.chars match {
+    [q, ..tail] where q == "'" || q == "\"" -> read_text(
+      advance(start, tail, 1),
+      if declaration { Literal(q) } else { Attribute(q) },
+      [],
+    )
+    _ -> fail LexError("expected quoted value", start.offset)
+  }
+}
+
+fn encoding(value: String) -> Bool {
+  String.code_points(value).filter_map(String.from_code_point) match {
+    [c, ..tail] where letter(c) -> List.all(
+      tail,
+      |x| letter(x) || digit(x) || x == "." || x == "_" || x == "-",
+    )
+    _ -> False
+  }
+}
+
+fn declaration(i: Input, stage: Int) -> Input fails LexError {
+  start = skip_space(i)
+  start.chars match {
+    ["?", ">", ..tail] where stage > 0 -> advance(start, tail, 2)
+    _ where start.offset == i.offset -> fail LexError(
+      "expected whitespace in XML declaration",
+      i.offset,
+    )
+    _ -> {
+      (key, after) = name(start, [])
+      (value, rest) = quoted(after, True)
+      next = key match {
+        "version" where stage == 0 && value == "1.0" -> 1
+        "encoding" where stage == 1 && encoding(value) -> 2
+        "standalone" where (stage == 1 || stage == 2) && (value == "yes" || value == "no") -> 3
+        _ -> fail LexError("invalid XML 1.0 declaration", start.offset)
+      }
+      declaration(rest, next)
+    }
+  }
+}
+
+fn discard(i: Input, comment: Bool) -> Input fails LexError {
+  i.chars match {
+    ["-", "-", ">", ..tail] where comment -> advance(i, tail, 3)
+    ["-", "-", ..] where comment -> fail LexError("unexpected -- in comment", i.offset)
+    ["?", ">", ..tail] where !comment -> advance(i, tail, 2)
+    [_, ..tail] -> discard(advance(i, tail, 1), comment)
+    []          -> fail LexError("unterminated comment or processing instruction", i.offset)
+  }
+}
+
+fn instruction(i: Input) -> Input fails LexError {
+  (target, rest) = name(i, [])
+  if String.to_ascii_lowercase(target) == "xml" {
+    fail LexError("reserved processing instruction target", i.offset)
+  } else {
+    rest.chars match {
+      ["?", ">", ..tail]     -> advance(rest, tail, 2)
+      [c, ..] where space(c) -> discard(rest, False)
+      _                      -> fail LexError("invalid processing instruction", rest.offset)
+    }
+  }
+}
+
+fn attributes(i: Input, attrs: Map[String, String]) -> (Map[String, String], Bool, Input)
+  fails LexError {
+  start = skip_space(i)
+  start.chars match {
+    [">", ..tail]                    -> (attrs, False, advance(start, tail, 1))
+    ["/", ">", ..tail]               -> (attrs, True, advance(start, tail, 2))
+    _ where i.offset == start.offset -> fail LexError("expected whitespace or end of tag", i.offset)
+    _ -> {
+      (key, after) = name(start, [])
+      if Map.contains(attrs, key) {
+        fail LexError("duplicate attribute #{key}", start.offset)
+      } else {
+        (value, rest) = quoted(after, False)
+        attributes(rest, Map.insert(attrs, key, value))
+      }
+    }
+  }
+}
+
+pub fn start(source: String) -> Input fails LexError {
+  points = String.code_points(source)
+  List.find_index(points, |n| !valid(n)) match {
+    Some(offset) -> fail LexError("invalid XML character", offset)
+    None -> {
+      input = points match {
+        [0xFEFF, ..tail] -> Input(List.filter_map(tail, String.from_code_point), 1)
+        _                -> Input(List.filter_map(points, String.from_code_point), 0)
+      }
+      input.chars match {
+        ["<", "?", "x", "m", "l", c, ..tail] where space(c) -> declaration(
+          advance(input, [c, ..tail], 5),
+          0,
+        )
+        _ -> input
+      }
+    }
+  }
+}
+
+pub fn next(i: Input) -> (Token, Input) fails LexError {
+  i.chars match {
+    []                           -> (Eof, i)
+    ["<", "!", "-", "-", ..tail] -> (Ignored, discard(advance(i, tail, 4), True))
+    ["<", "?", ..tail]           -> (Ignored, instruction(advance(i, tail, 2)))
+    ["<", "!", "[", "C", "D", "A", "T", "A", "[", ..tail] -> {
+      (value, rest) = read_text(advance(i, tail, 9), Cdata, [])
+      (Characters(value), rest)
+    }
+    ["<", "!", ..]               -> fail LexError("unsupported declaration or DTD", i.offset)
+    ["<", "/", ..tail] -> {
+      start = advance(i, tail, 2)
+      (key, after) = name(start, [])
+      end = skip_space(after)
+      end.chars match {
+        [">", ..more] -> (EndTag(key, start.offset), advance(end, more, 1))
+        _             -> fail LexError("expected >", end.offset)
+      }
+    }
+    ["<", ..tail] -> {
+      (key, after) = name(advance(i, tail, 1), [])
+      (attrs, empty, rest) = attributes(after, Map.empty())
+      (StartTag(key, attrs, empty), rest)
+    }
+    _ -> {
+      (value, rest) = read_text(i, Content, [])
+      (Characters(value), rest)
+    }
+  }
+}

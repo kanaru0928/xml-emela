@@ -1,0 +1,32 @@
+import Lexer.{StartTag, EndTag, Characters, Eof}
+import Std.Map
+
+@test
+fn tag_tokens() {
+  input = Lexer.start("<a k='&amp;'>本<br/></a>")
+  (start, body) = Lexer.next(input)
+  start match {
+    StartTag("a", attrs, False) -> assert Map.get(attrs, "k") == Some("&")
+    _                           -> panic("expected opening tag with attributes")
+  }
+  (content, child) = Lexer.next(body)
+  assert (content match {
+    Characters("本") -> True
+    _                -> False
+  })
+  (empty, closing) = Lexer.next(child)
+  assert (empty match {
+    StartTag("br", _, True) -> True
+    _                       -> False
+  })
+  (end, rest) = Lexer.next(closing)
+  end match {
+    EndTag("a", offset) -> assert offset == 21
+    _                   -> panic("expected closing tag")
+  }
+  (last, _) = Lexer.next(rest)
+  assert (last match {
+    Eof -> True
+    _   -> False
+  })
+}

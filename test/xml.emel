@@ -117,3 +117,14 @@ fn deep_tree() {
   )
   assert leaf.name == "leaf"
 }
+
+@test
+fn whitespace_around_root() {
+  root = Lib.parse(" \n<!--before--> <x> \t </x> <?after?> ")
+  assert text(root.children) == " \t "
+  assert error_offset("&#32;<x/>") == 0
+  assert error_offset("<x/><![CDATA[ ]]>") == 4
+  assert error_offset("<x/> text") == 5
+  assert error_offset("<x a='") == 6
+  assert error_offset("<x><![CDATA[") == 12
+}
