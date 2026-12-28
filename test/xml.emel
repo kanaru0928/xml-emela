@@ -128,3 +128,24 @@ fn whitespace_around_root() {
   assert error_offset("<x a='") == 6
   assert error_offset("<x><![CDATA[") == 12
 }
+
+@test
+fn xml_name_ranges() {
+  root = Lib.parse("<\u{10000}a\u{300} x-y.9\u{B7}\u{2040}='ok'/>")
+  assert root.name == "\u{10000}a\u{300}"
+  assert Map.get(root.attributes, "x-y.9\u{B7}\u{2040}") == Some("ok")
+  assert Lib.parse("<\u{EFFFF}/>").name == "\u{EFFFF}"
+  assert error_offset("<\u{F0000}/>") == 1
+  assert error_offset("<\u{300}x/>") == 1
+  assert error_offset("<x \u{B7}a='1'/>") == 3
+  assert error_offset("<本\u{300}\u{37E}/>") == 3
+  assert error_offset("<x a!b='x'/>") == 4
+}
+
+@test
+fn encoding_names() {
+  assert Lib.parse("<?xml version='1.0' encoding='aB_0.1-2'?><x/>").name == "x"
+  List.each(["", "1a", "-utf", "a b", "utf:8", "UTF8\n", "本"], |value| {
+    assert error_offset("<?xml version='1.0' encoding='#{value}'?><x/>") == 20
+  })
+}

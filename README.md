@@ -1,6 +1,7 @@
 # xml-emela
 
-Read XML strings in Emela without external dependencies.
+Read XML strings in Emela.
+The lexer uses [regex-emela v0.1.0](https://github.com/kanaru0928/regex-emela/tree/v0.1.0) to validate XML names and encoding names.
 `Lib.parse` returns the root `Element` or raises `SyntaxError(message, offset)`.
 The zero-based offset counts Unicode code points in the original string.
 
@@ -42,4 +43,4 @@ Serialization is planned.
 
 ## Development
 
-Use Emela 0.29.2 and run `emela check`, `emela fmt --check src test` and `emela test`.
+Use Emela 0.29.2 and run `emela pome install`, `emela check`, `emela fmt --check src test` and `emela test`.
