@@ -1,0 +1,64 @@
+import Internal.Parser.{InvalidSyntax, StartTag, EndTag, Content, EndDocument}
+import Std.Map
+
+@test
+fn tag_events() {
+  input = Parser.start("<a k='&amp;'>本<br/></a>")
+  (start, _, body) = Parser.next(input, outside_root: True)
+  start match {
+    StartTag("a", attrs, False) -> assert Map.get(attrs, "k") == Some("&")
+    _                           -> panic("expected opening tag with attributes")
+  }
+  (content, _, child) = Parser.next(body, outside_root: False)
+  assert (content match {
+    Content("本") -> True
+    _             -> False
+  })
+  (empty, _, closing) = Parser.next(child, outside_root: False)
+  assert (empty match {
+    StartTag("br", _, True) -> True
+    _                       -> False
+  })
+  (end, _, rest) = Parser.next(closing, outside_root: False)
+  end match {
+    EndTag("a", offset) -> assert offset == 21
+    _                   -> panic("expected closing tag")
+  }
+  (last, _, _) = Parser.next(rest, outside_root: True)
+  assert (last match {
+    EndDocument -> True
+    _           -> False
+  })
+}
+
+@test
+fn rejects_duplicate_attribute_at_second_name() {
+  input = Parser.start("<x a='1' a=\"2\"/>")
+  offset = {
+    _ = Parser.next(input, outside_root: True)
+    -1
+  } escape {
+    InvalidSyntax(_, position) -> position
+  }
+  assert offset == 9
+}
+
+@test
+fn declaration_fields_must_be_ordered() {
+  List.each(
+    [
+      "<?xml encoding='utf-8' version='1.0'?>",
+      "<?xml version='1.0' standalone='no' encoding='utf-8'?>",
+      "<?xml version='1.0' standalone='no' standalone='yes'?>",
+    ],
+    |source| {
+      rejected = {
+        _ = Parser.start(source)
+        False
+      } escape {
+        InvalidSyntax(..) -> True
+      }
+      assert rejected
+    },
+  )
+}

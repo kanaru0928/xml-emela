@@ -1,4 +1,4 @@
-import Lexer.{Input, LexError, StartTag, EndTag, Characters, Ignored, Eof}
+import Internal.Parser.{Cursor, InvalidSyntax, StartTag, EndTag, Content, Ignored, EndDocument}
 import Std.Map.{Map}
 
 ## An element with literal qualified names and children in document order.
@@ -24,22 +24,21 @@ fn attach(element: Element, parents: List[Element]) -> (List[Element], Option[El
 }
 
 # Each open element accumulates children in reverse until its closing tag.
-fn document(input: Input, stack: List[Element], root: Option[Element]) -> Element
-  fails SyntaxError | LexError {
-  i = if List.is_empty(stack) { Lexer.skip_space(input) } else { input }
-  (token, rest) = Lexer.next(i)
-  token match {
-    Eof -> stack match {
-      [top, ..] -> fail SyntaxError("missing </#{top.name}>", i.offset)
-      []        -> Option.or_fail(root, SyntaxError("missing root", i.offset))
+fn document(cursor: Cursor, stack: List[Element], root: Option[Element]) -> Element
+  fails SyntaxError | InvalidSyntax {
+  (event, position, rest) = Parser.next(cursor, outside_root: List.is_empty(stack))
+  event match {
+    EndDocument -> stack match {
+      [top, ..] -> fail SyntaxError("missing </#{top.name}>", position)
+      []        -> Option.or_fail(root, SyntaxError("missing root", position))
     }
     Ignored -> document(rest, stack, root)
-    Characters(value) -> stack match {
-      []               -> fail SyntaxError("text outside root", i.offset)
+    Content(value) -> stack match {
+      []               -> fail SyntaxError("text outside root", position)
       [top, ..parents] -> document(rest, [add(top, Text(value)), ..parents], root)
     }
     StartTag(key, attrs, empty) -> root match {
-      Some(_) -> fail SyntaxError("unexpected markup after root", i.offset)
+      Some(_) -> fail SyntaxError("unexpected markup after root", position)
       None -> {
         element = Element(key, attrs, [])
         if empty {
@@ -67,7 +66,7 @@ fn document(input: Input, stack: List[Element], root: Option[Element]) -> Elemen
 
 ## Parse a decoded XML 1.0 string. DTDs are rejected and namespace prefixes are preserved.
 pub fn parse(source: String) -> Element fails SyntaxError {
-  document(Lexer.start(source), [], None) escape {
-    LexError(message, offset) -> fail SyntaxError(message, offset)
+  document(Parser.start(source), [], None) escape {
+    InvalidSyntax(message, offset) -> fail SyntaxError(message, offset)
   }
 }

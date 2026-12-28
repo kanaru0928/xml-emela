@@ -1,32 +1,19 @@
-import Lexer.{StartTag, EndTag, Characters, Eof}
-import Std.Map
+import Internal.Lexer.{Body, Tag, OpenTag, Name, Equals, Quoted, SelfClose, Eof}
 
 @test
-fn tag_tokens() {
-  input = Lexer.start("<a k='&amp;'>本<br/></a>")
-  (start, body) = Lexer.next(input)
-  start match {
-    StartTag("a", attrs, False) -> assert Map.get(attrs, "k") == Some("&")
-    _                           -> panic("expected opening tag with attributes")
-  }
-  (content, child) = Lexer.next(body)
-  assert (content match {
-    Characters("本") -> True
-    _                -> False
-  })
-  (empty, closing) = Lexer.next(child)
-  assert (empty match {
-    StartTag("br", _, True) -> True
-    _                       -> False
-  })
-  (end, rest) = Lexer.next(closing)
-  end match {
-    EndTag("a", offset) -> assert offset == 21
-    _                   -> panic("expected closing tag")
-  }
-  (last, _) = Lexer.next(rest)
-  assert (last match {
-    Eof -> True
-    _   -> False
-  })
+fn duplicate_attributes_are_separate_tokens() {
+  input = Lexer.start("<x a='1' a=\"2\"/>")
+  (open, start) = Lexer.next(input, Body)
+  assert open == OpenTag
+  end = List.fold(
+    [Name("x"), Name("a"), Equals, Quoted("1"), Name("a"), Equals, Quoted("2"), SelfClose],
+    start,
+    |cursor, expected| {
+      (token, rest) = Lexer.next(Lexer.skip_space(cursor), Tag)
+      assert token == expected
+      rest
+    },
+  )
+  (last, _) = Lexer.next(end, Body)
+  assert last == Eof
 }

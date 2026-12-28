@@ -1,14 +1,26 @@
 import RegexEmela.{Pattern}
-import Std.Map.{Map}
 
 pub error LexError(message: String, offset: Int)
 
 pub enum Token {
-  StartTag(name: String, attributes: Map[String, String], empty: Bool)
-  EndTag(name: String, name_offset: Int)
+  OpenTag
+  OpenEndTag
+  OpenInstruction
+  Comment
   Characters(value: String)
-  Ignored
+  Name(value: String)
+  Equals
+  Quoted(value: String)
+  CloseTag
+  SelfClose
+  CloseInstruction
   Eof
+} derive Eq, Show
+
+pub enum Context {
+  Body
+  Tag
+  Declaration
 }
 
 pub type Input(chars: List[String], offset: Int, name_pattern: Pattern)
@@ -65,10 +77,9 @@ fn name_pattern() -> Pattern {
 
 fn name(i: Input, acc: List[String]) -> (String, Input) fails LexError {
   i.chars match {
-    [c, ..tail] where !(space(c) || c == "/" || c == ">" || c == "=" || c == "?") -> name(
-      advance(i, tail, 1),
-      [c, ..acc],
-    )
+    [c, ..tail] where !(
+      space(c) || c == "/" || c == ">" || c == "=" || c == "?" || c == "\"" || c == "'" || c == "<"
+    ) -> name(advance(i, tail, 1), [c, ..acc])
     _ -> {
       length = List.length(acc)
       start = i.offset - length
@@ -157,48 +168,6 @@ fn read_text(i: Input, mode: Mode, acc: List[String]) -> (String, Input) fails L
   }
 }
 
-fn quoted(i: Input, declaration: Bool) -> (String, Input) fails LexError {
-  equals = skip_space(i)
-  start = equals.chars match {
-    ["=", ..tail] -> skip_space(advance(equals, tail, 1))
-    _             -> fail LexError("expected =", equals.offset)
-  }
-  start.chars match {
-    [q, ..tail] where q == "'" || q == "\"" -> read_text(
-      advance(start, tail, 1),
-      if declaration { Literal(q) } else { Attribute(q) },
-      [],
-    )
-    _ -> fail LexError("expected quoted value", start.offset)
-  }
-}
-
-fn encoding(value: String) -> Bool {
-  RegexEmela.full_match(compile("[A-Za-z][A-Za-z0-9._-]*"), value)
-}
-
-fn declaration(i: Input, stage: Int) -> Input fails LexError {
-  start = skip_space(i)
-  start.chars match {
-    ["?", ">", ..tail] where stage > 0 -> advance(start, tail, 2)
-    _ where start.offset == i.offset -> fail LexError(
-      "expected whitespace in XML declaration",
-      i.offset,
-    )
-    _ -> {
-      (key, after) = name(start, [])
-      (value, rest) = quoted(after, True)
-      next = key match {
-        "version" where stage == 0 && value == "1.0" -> 1
-        "encoding" where stage == 1 && encoding(value) -> 2
-        "standalone" where (stage == 1 || stage == 2) && (value == "yes" || value == "no") -> 3
-        _ -> fail LexError("invalid XML 1.0 declaration", start.offset)
-      }
-      declaration(rest, next)
-    }
-  }
-}
-
 fn discard(i: Input, comment: Bool) -> Input fails LexError {
   i.chars match {
     ["-", "-", ">", ..tail] where comment -> advance(i, tail, 3)
@@ -209,86 +178,62 @@ fn discard(i: Input, comment: Bool) -> Input fails LexError {
   }
 }
 
-fn instruction(i: Input) -> Input fails LexError {
-  (target, rest) = name(i, [])
-  if String.to_ascii_lowercase(target) == "xml" {
-    fail LexError("reserved processing instruction target", i.offset)
-  } else {
-    rest.chars match {
-      ["?", ">", ..tail]     -> advance(rest, tail, 2)
-      [c, ..] where space(c) -> discard(rest, False)
-      _                      -> fail LexError("invalid processing instruction", rest.offset)
-    }
-  }
-}
-
-fn attributes(i: Input, attrs: Map[String, String]) -> (Map[String, String], Bool, Input)
-  fails LexError {
-  start = skip_space(i)
-  start.chars match {
-    [">", ..tail]                    -> (attrs, False, advance(start, tail, 1))
-    ["/", ">", ..tail]               -> (attrs, True, advance(start, tail, 2))
-    _ where i.offset == start.offset -> fail LexError("expected whitespace or end of tag", i.offset)
-    _ -> {
-      (key, after) = name(start, [])
-      if Map.contains(attrs, key) {
-        fail LexError("duplicate attribute #{key}", start.offset)
-      } else {
-        (value, rest) = quoted(after, False)
-        attributes(rest, Map.insert(attrs, key, value))
-      }
-    }
-  }
-}
-
 pub fn start(source: String) -> Input fails LexError {
   points = String.code_points(source)
   List.find_index(points, |n| !valid(n)) match {
     Some(offset) -> fail LexError("invalid XML character", offset)
     None -> {
       pattern = name_pattern()
-      input = points match {
+      points match {
         [0xFEFF, ..tail] -> Input(List.filter_map(tail, String.from_code_point), 1, pattern)
         _                -> Input(List.filter_map(points, String.from_code_point), 0, pattern)
-      }
-      input.chars match {
-        ["<", "?", "x", "m", "l", c, ..tail] where space(c) -> declaration(
-          advance(input, [c, ..tail], 5),
-          0,
-        )
-        _ -> input
       }
     }
   }
 }
 
-pub fn next(i: Input) -> (Token, Input) fails LexError {
-  i.chars match {
-    []                           -> (Eof, i)
-    ["<", "!", "-", "-", ..tail] -> (Ignored, discard(advance(i, tail, 4), True))
-    ["<", "?", ..tail]           -> (Ignored, instruction(advance(i, tail, 2)))
-    ["<", "!", "[", "C", "D", "A", "T", "A", "[", ..tail] -> {
+pub fn instruction_data(i: Input) -> Input fails LexError {
+  discard(i, False)
+}
+
+pub fn next(i: Input, context: Context) -> (Token, Input) fails LexError {
+  (context, i.chars) match {
+    (_, [])                    -> (Eof, i)
+    (Body, ["<", "!", "-", "-", ..tail]) -> (Comment, discard(advance(i, tail, 4), True))
+    (Body, ["<", "?", ..tail]) -> (OpenInstruction, advance(i, tail, 2))
+    (Body, ["<", "!", "[", "C", "D", "A", "T", "A", "[", ..tail]) -> {
       (value, rest) = read_text(advance(i, tail, 9), Cdata, [])
       (Characters(value), rest)
     }
-    ["<", "!", ..]               -> fail LexError("unsupported declaration or DTD", i.offset)
-    ["<", "/", ..tail] -> {
-      start = advance(i, tail, 2)
-      (key, after) = name(start, [])
-      end = skip_space(after)
-      end.chars match {
-        [">", ..more] -> (EndTag(key, start.offset), advance(end, more, 1))
-        _             -> fail LexError("expected >", end.offset)
-      }
-    }
-    ["<", ..tail] -> {
-      (key, after) = name(advance(i, tail, 1), [])
-      (attrs, empty, rest) = attributes(after, Map.empty())
-      (StartTag(key, attrs, empty), rest)
-    }
-    _ -> {
+    (Body, ["<", "!", ..])     -> fail LexError("unsupported declaration or DTD", i.offset)
+    (Body, ["<", "/", ..tail]) -> (OpenEndTag, advance(i, tail, 2))
+    (Body, ["<", ..tail])      -> (OpenTag, advance(i, tail, 1))
+    (Body, _) -> {
       (value, rest) = read_text(i, Content, [])
       (Characters(value), rest)
     }
+    (_, [">", ..tail])         -> (CloseTag, advance(i, tail, 1))
+    (_, ["/", ">", ..tail])    -> (SelfClose, advance(i, tail, 2))
+    (_, ["?", ">", ..tail])    -> (CloseInstruction, advance(i, tail, 2))
+    (_, ["=", ..tail])         -> (Equals, advance(i, tail, 1))
+    (_, [q, ..tail]) where q == "'" || q == "\"" -> {
+      mode = context match {
+        Declaration -> Literal(q)
+        _           -> Attribute(q)
+      }
+      (value, rest) = read_text(advance(i, tail, 1), mode, [])
+      (Quoted(value), rest)
+    }
+    _ -> {
+      (key, rest) = name(i, [])
+      (Name(key), rest)
+    }
+  }
+}
+
+pub fn declaration_open(i: Input) -> Option[Input] {
+  i.chars match {
+    ["<", "?", "x", "m", "l", c, ..tail] where space(c) -> Some(advance(i, [c, ..tail], 5))
+    _                                                   -> None
   }
 }
