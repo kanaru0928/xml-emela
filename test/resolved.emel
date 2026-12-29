@@ -1,0 +1,184 @@
+import Lib.{Limits, Name, ResolvedElement, ResolvedChild, ResolvedText, SyntaxError, WriteError}
+import Std.Map
+
+fn read(source: String) -> ResolvedElement fails SyntaxError {
+  Lib.parse_resolved(source, Limits(4096, 16))
+}
+
+@test
+fn namespace_scope() {
+  root = read(
+    "<r xmlns='urn:d' xmlns:p='urn:a'><p:x id='1' p:id='2'/><p:x xmlns:p='urn:b' xmlns=''><x/></p:x><p:x/><x/></r>",
+  )
+  assert root.name == Name("urn:d", "r")
+  assert Map.is_empty(root.attributes)
+  root.children match {
+    [ResolvedChild(a), ResolvedChild(b), ResolvedChild(c), ResolvedChild(d)] -> {
+      assert a.name == Name("urn:a", "x")
+      assert Map.get(a.attributes, Name("", "id")) == Some("1")
+      assert Map.get(a.attributes, Name("urn:a", "id")) == Some("2")
+      assert b.name == Name("urn:b", "x")
+      b.children match {
+        [ResolvedChild(inner)] -> assert inner.name == Name("", "x")
+        _                      -> panic("expected child")
+      }
+      assert c.name == a.name
+      assert d.name == Name("urn:d", "x")
+    }
+    _ -> panic("expected four children")
+  }
+}
+
+@test
+fn aliases() {
+  root = read("<r xmlns:a='urn:x' xmlns:b='urn:x'><a:Item/><b:Item/></r>")
+  root.children match {
+    [ResolvedChild(a), ResolvedChild(b)] -> {
+      assert a.name == Name("urn:x", "Item")
+      assert a.name == b.name
+    }
+    _ -> panic("expected two children")
+  }
+}
+
+@test
+fn bad_namespaces() {
+  List.each(
+    [
+      "<p:r/>",
+      "<r p:x='1'/>",
+      "<r xmlns:a='urn:x' xmlns:b='urn:x' a:k='1' b:k='2'/>",
+      "<r xmlns:p=''/>",
+      "<r xmlns:xml='wrong'/>",
+      "<r xmlns:xmlns='urn:x'/>",
+      "<r xmlns='http://www.w3.org/XML/1998/namespace'/>",
+      "<r xmlns:p='http://www.w3.org/2000/xmlns/'/>",
+      "<:r/>",
+      "<r:/>",
+      "<a:b:c/>",
+      "<r xmlns:1x='urn:x'/>",
+      "<r xmlns:a='urn:x' a:1='x'/>",
+      "<r><a xmlns:p='urn:a'/><p:b/></r>",
+      "<a:r xmlns:a='u' xmlns:b='u'></b:r>",
+    ],
+    |source| {
+      rejected = {
+        _ = read(source)
+        False
+      } escape {
+        SyntaxError(..) -> True
+      }
+      assert rejected
+    },
+  )
+  assert Lib.parse("<p:r/>").name == "p:r"
+}
+
+@test
+fn write_mixed_content() {
+  limits = Limits(1024, 8)
+  item = ResolvedElement(
+    Name("", "Item"),
+    Map.from_list([(Name("", "key"), "a&b")]),
+    [ResolvedText("x<y")],
+  )
+  assert Lib.write(item, limits) == "<Item key=\"a&amp;b\">x&lt;y</Item>"
+  root = read("<r>a<i/>b<i/>c</r>")
+  assert Lib.write(root, limits) == "<r>a<i/>b<i/>c</r>"
+  special = ResolvedElement(
+    Name("", "本"),
+    Map.from_list([(Name("", "id"), "\"'&<>\t\n\r")]),
+    [ResolvedText("]]>\r😀")],
+  )
+  encoded = Lib.write(special, limits)
+  assert encoded == "<本 id=\"&quot;'&amp;&lt;&gt;&#9;&#10;&#13;\">]]&gt;&#13;😀</本>"
+  assert Map.get(read(encoded).attributes, Name("", "id")) == Some("\"'&<>\t\n\r")
+}
+
+@test
+fn write_scopes() {
+  root = read(
+    "<r xmlns='urn:a' xmlns:p='urn:b&amp;c' xml:lang='en'><x p:id='1'><p:y/></x><p:z/></r>",
+  )
+  xml = Lib.write(root, Limits(4096, 16))
+  assert xml
+    == "<ns1:r xmlns:ns1=\"urn:a\" xml:lang=\"en\"><ns1:x ns2:id=\"1\" xmlns:ns2=\"urn:b&amp;c\"><ns2:y/></ns1:x><ns2:z xmlns:ns2=\"urn:b&amp;c\"/></ns1:r>"
+  assert Lib.write(read(xml), Limits(4096, 16)) == xml
+}
+
+fn cannot_write(root: ResolvedElement, limits: Limits) -> Bool {
+  {
+    _ = Lib.write(root, limits)
+    False
+  } escape {
+    WriteError(_) -> True
+  }
+}
+
+@test
+fn invalid_output() {
+  limits = Limits(1024, 8)
+  root = read("<r/>")
+  List.each(["", "1a", "a:b", "x y", "a>", "x\u{1}"], |local| {
+    name = Name("", local)
+    assert cannot_write(ResolvedElement(name:, ..root), limits)
+    assert cannot_write(ResolvedElement(attributes: Map.from_list([(name, "1")]), ..root), limits)
+  })
+  assert cannot_write(ResolvedElement(children: [ResolvedText("\u{1}")], ..root), limits)
+  assert cannot_write(ResolvedElement(name: Name("urn:\u{1}", "r"), ..root), limits)
+  assert cannot_write(
+    ResolvedElement(name: Name("http://www.w3.org/2000/xmlns/", "r"), ..root),
+    limits,
+  )
+  assert cannot_write(
+    ResolvedElement(attributes: Map.from_list([(Name("", "xmlns"), "x")]), ..root),
+    limits,
+  )
+  assert cannot_write(
+    ResolvedElement(attributes: Map.from_list([(Name("", "id"), "\u{1}")]), ..root),
+    limits,
+  )
+}
+
+@test
+fn resolved_limits() {
+  List.each(
+    [("<r>本</r>", 10, 1), ("<r><a/></r>", 11, 2), ("<r>&amp;</r>", 12, 1)],
+    |(xml, bytes, depth)| {
+      limits = Limits(bytes, depth)
+      root = Lib.parse_resolved(xml, limits)
+      assert Lib.write(root, limits) == xml
+      List.each([Limits(bytes - 1, depth), Limits(bytes, depth - 1)], |smaller| {
+        assert cannot_write(root, smaller)
+        rejected = {
+          _ = Lib.parse_resolved(xml, smaller)
+          False
+        } escape {
+          SyntaxError(..) -> True
+        }
+        assert rejected
+      })
+    },
+  )
+}
+
+@test
+fn deep_round_trip() {
+  levels = List.range(0, 5000)
+  start = String.concat(levels.map(|_| "<x>"))
+  end = String.concat(levels.map(|_| "</x>"))
+  source = "#{start}<leaf/>#{end}"
+  limits = Limits(String.byte_size(source), 5001)
+  root = Lib.parse_resolved(source, limits)
+  assert Lib.write(root, limits) == source
+  assert cannot_write(root, Limits(max_depth: 5000, ..limits))
+}
+
+@test
+fn namespace_and_attribute_budget() {
+  root = read("<r xmlns='urn:a' k='&quot;'/>")
+  xml = "<ns1:r xmlns:ns1=\"urn:a\" k=\"&quot;\"/>"
+  size = String.byte_size(xml)
+  assert Lib.write(root, Limits(size, 1)) == xml
+  assert cannot_write(root, Limits(size - 1, 1))
+}

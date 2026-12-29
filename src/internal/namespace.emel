@@ -1,0 +1,69 @@
+import Internal.Lexer
+import Internal.Parser.{InvalidSyntax}
+import RegexEmela.{Pattern}
+import Std.Map.{Map}
+
+pub const XML: String = "http://www.w3.org/XML/1998/namespace"
+pub const XMLNS: String = "http://www.w3.org/2000/xmlns/"
+
+fn split(pattern: Pattern, key: String, offset: Int) -> (String, String) fails InvalidSyntax {
+  # The lexer has already checked the XML Name production for the whole key.
+  String.split(key, ":") match {
+    [local] -> ("", local)
+    [prefix, local] where prefix != "" && Lexer.valid_ncname(pattern, local) -> (prefix, local)
+    _       -> fail InvalidSyntax("invalid qualified name #{key}", offset)
+  }
+}
+
+pub fn is_declaration(key: String) -> Bool {
+  key == "xmlns" || String.starts_with(key, "xmlns:")
+}
+
+pub fn declarations(
+  pattern: Pattern,
+  inherited: Map[String, String],
+  attrs: Map[String, String],
+  offset: Int,
+) -> Map[String, String] fails InvalidSyntax {
+  Map.fold(attrs, inherited, |scope, key, uri| {
+    if is_declaration(key) {
+      prefix = if key == "xmlns" {
+        ""
+      } else {
+        (_, local) = split(pattern, key, offset)
+        local
+      }
+      if (
+        prefix == "xmlns"
+          || uri == XMLNS
+          || (prefix == "xml") != (uri == XML)
+          || (prefix != "" && uri == "")
+      ) {
+        fail InvalidSyntax("invalid namespace declaration #{key}", offset)
+      }
+      Map.insert(scope, prefix, uri)
+    } else {
+      scope
+    }
+  })
+}
+
+pub fn expand(
+  pattern: Pattern,
+  scope: Map[String, String],
+  key: String,
+  attribute: Bool,
+  offset: Int,
+) -> (String, String) fails InvalidSyntax {
+  (prefix, local) = split(pattern, key, offset)
+  uri = prefix match {
+    "" where attribute -> ""
+    "" -> Option.or(Map.get(scope, ""), "")
+    "xml" -> XML
+    _ -> Option.or_fail(
+      Map.get(scope, prefix),
+      InvalidSyntax("undeclared prefix #{prefix}", offset),
+    )
+  }
+  (uri, local)
+}

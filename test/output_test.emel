@@ -1,0 +1,14 @@
+import Internal.Output.{InvalidOutput}
+
+@test
+fn escaped_byte_budget() {
+  value = Output.escaped(Output.start(8), "本&", False)
+  assert Output.finish(value) == "本&amp;"
+  rejected = {
+    _ = Output.escaped(Output.start(7), "本&", False)
+    False
+  } escape {
+    InvalidOutput(_) -> True
+  }
+  assert rejected
+}

@@ -1,4 +1,9 @@
-import Internal.Parser.{Cursor, InvalidSyntax, StartTag, EndTag, Content, Ignored, EndDocument}
+import Internal.Output.{Output, InvalidOutput}
+import RegexEmela.{Pattern}
+import Internal.Parser.{Cursor, InvalidSyntax}
+import Internal.Tree.{Builder, Tag}
+import Internal.Lexer
+import Internal.Namespace
 import Std.Map.{Map}
 
 ## An element with literal qualified names and children in document order.
@@ -12,61 +17,141 @@ pub enum Node {
 ## Zero-based Unicode code point offset in the original string.
 pub error SyntaxError(message: String, offset: Int) derive Show
 
-fn add(parent: Element, node: Node) -> Element {
-  Element(children: [node, ..parent.children], ..parent)
-}
-
-fn attach(element: Element, parents: List[Element]) -> (List[Element], Option[Element]) {
-  parents match {
-    []               -> ([], Some(element))
-    [parent, ..more] -> ([add(parent, Child(element)), ..more], None)
-  }
-}
-
-# Each open element accumulates children in reverse until its closing tag.
-fn document(cursor: Cursor, stack: List[Element], root: Option[Element]) -> Element
-  fails SyntaxError | InvalidSyntax {
-  (event, position, rest) = Parser.next(cursor, outside_root: List.is_empty(stack))
-  event match {
-    EndDocument -> stack match {
-      [top, ..] -> fail SyntaxError("missing </#{top.name}>", position)
-      []        -> Option.or_fail(root, SyntaxError("missing root", position))
-    }
-    Ignored -> document(rest, stack, root)
-    Content(value) -> stack match {
-      []               -> fail SyntaxError("text outside root", position)
-      [top, ..parents] -> document(rest, [add(top, Text(value)), ..parents], root)
-    }
-    StartTag(key, attrs, empty) -> root match {
-      Some(_) -> fail SyntaxError("unexpected markup after root", position)
-      None -> {
-        element = Element(key, attrs, [])
-        if empty {
-          (open, result) = attach(element, stack)
-          document(rest, open, result)
-        } else {
-          document(rest, [element, ..stack], None)
-        }
-      }
-    }
-    EndTag(key, offset) -> stack match {
-      [] -> fail SyntaxError("unexpected </#{key}>", offset)
-      [top, ..] where key != top.name -> fail SyntaxError(
-        "expected </#{top.name}>, found </#{key}>",
-        offset,
-      )
-      [top, ..parents] -> {
-        element = Element(children: List.reverse(top.children), ..top)
-        (open, result) = attach(element, parents)
-        document(rest, open, result)
-      }
-    }
-  }
+fn literal(cursor: Cursor) -> Element fails InvalidSyntax {
+  Tree.read(cursor, Builder(|key, attrs, scope, _| Tag(key, attrs, scope), Element, Child, Text))
 }
 
 ## Parse a decoded XML 1.0 string. DTDs are rejected and namespace prefixes are preserved.
 pub fn parse(source: String) -> Element fails SyntaxError {
-  document(Parser.start(source), [], None) escape {
+  literal(Parser.start(source)) escape {
     InvalidSyntax(message, offset) -> fail SyntaxError(message, offset)
+  }
+}
+
+## Inclusive UTF-8 byte and element depth limits. The root has depth one.
+pub type Limits(max_bytes: Int, max_depth: Int)
+
+## Parse with the same literal names as parse, checking limits during reading.
+pub fn parse_with_limits(source: String, limits: Limits) -> Element fails SyntaxError {
+  literal(Parser.start_limited(source, limits.max_bytes, limits.max_depth)) escape {
+    InvalidSyntax(message, offset) -> fail SyntaxError(message, offset)
+  }
+}
+
+## Expanded XML name. An empty URI means no namespace.
+pub type Name(uri: String, local: String) derive Eq, Ord, Show
+
+pub type ResolvedElement(name: Name, attributes: Map[Name, String], children: List[ResolvedNode])
+
+pub enum ResolvedNode {
+  ResolvedChild(element: ResolvedElement)
+  ResolvedText(value: String)
+}
+
+## Resolve namespace declarations while reading. Original prefixes are discarded.
+pub fn parse_resolved(source: String, limits: Limits) -> ResolvedElement fails SyntaxError {
+  {
+    cursor = Parser.start_limited(source, limits.max_bytes, limits.max_depth)
+    pattern = Parser.name_pattern(cursor)
+    open = |key, attrs, inherited, offset| {
+      scope = Namespace.declarations(pattern, inherited, attrs, offset)
+      (uri, local) = Namespace.expand(pattern, scope, key, False, offset)
+      attributes = Map.fold(attrs, Map.empty(), |acc, raw, value| {
+        if Namespace.is_declaration(raw) {
+          acc
+        } else {
+          (ns, part) = Namespace.expand(pattern, scope, raw, True, offset)
+          name = Name(ns, part)
+          if Map.contains(acc, name) {
+            fail InvalidSyntax("duplicate expanded attribute #{raw}", offset)
+          }
+          Map.insert(acc, name, value)
+        }
+      })
+      Tag(Name(uri, local), attributes, scope)
+    }
+    Tree.read(cursor, Builder(open, ResolvedElement, ResolvedChild, ResolvedText))
+  } escape {
+    InvalidSyntax(message, offset) -> fail SyntaxError(message, offset)
+  }
+}
+
+pub error WriteError(message: String) derive Show
+
+type Pending(key: String, scope: Map[String, String], siblings: List[ResolvedNode])
+
+fn emit(
+  pattern: Pattern,
+  out: Output,
+  scope: Map[String, String],
+  depth_left: Int,
+  nodes: List[ResolvedNode],
+  parents: List[Pending],
+) -> String fails InvalidOutput {
+  nodes match {
+    [] -> parents match {
+      [] -> Output.finish(out)
+      [Pending(key, inherited, siblings), ..rest] -> {
+        next = Output.append(out, "</#{key}>")
+        emit(pattern, next, inherited, depth_left + 1, siblings, rest)
+      }
+    }
+    [ResolvedText(value), ..rest] -> emit(
+      pattern,
+      Output.escaped(out, value, False),
+      scope,
+      depth_left,
+      rest,
+      parents,
+    )
+    [ResolvedChild(element), ..rest] -> {
+      if depth_left <= 0 {
+        fail InvalidOutput("XML exceeds depth limit")
+      }
+      name = element.name
+      (start, bindings, key) = Output.qualified(out, pattern, scope, name.uri, name.local, None)
+      (tag, current) = Map.fold(
+        element.attributes,
+        (start, bindings),
+        |(acc, active), attr, value| {
+          (next, updated, _) = Output.qualified(
+            acc,
+            pattern,
+            active,
+            attr.uri,
+            attr.local,
+            Some(value),
+          )
+          (next, updated)
+        },
+      )
+      if List.is_empty(element.children) {
+        emit(pattern, Output.append(tag, "/>"), scope, depth_left, rest, parents)
+      } else {
+        parent = Pending(key, scope, rest)
+        emit(
+          pattern,
+          Output.append(tag, ">"),
+          current,
+          depth_left - 1,
+          element.children,
+          [parent, ..parents],
+        )
+      }
+    }
+  }
+}
+
+## Serialize an expanded tree as XML 1.0, generating namespace prefixes as needed.
+pub fn write(root: ResolvedElement, limits: Limits) -> String fails WriteError {
+  emit(
+    Lexer.name_pattern(),
+    Output.start(limits.max_bytes),
+    Map.empty(),
+    limits.max_depth,
+    [ResolvedChild(root)],
+    [],
+  ) escape {
+    InvalidOutput(message) -> fail WriteError(message)
   }
 }
