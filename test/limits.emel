@@ -1,0 +1,33 @@
+import Lib.{Limits, SyntaxError}
+
+fn rejected(source: String, limits: Limits) -> Bool {
+  {
+    _ = Lib.parse_with_limits(source, limits)
+    False
+  } escape {
+    SyntaxError(..) -> True
+  }
+}
+
+@test
+fn input_limits() {
+  assert Lib.parse_with_limits("<r>本</r>", Limits(10, 1)).name == "r"
+  assert rejected("<r>本</r>", Limits(9, 1))
+  assert Lib.parse_with_limits("<r><a/></r>", Limits(11, 2)).name == "r"
+  assert rejected("<r><a/></r>", Limits(11, 1))
+  assert rejected("<r/>", Limits(4, 0))
+  assert Lib.parse_with_limits("<r><a/><b></b><c/></r>", Limits(30, 2)).name == "r"
+  assert rejected("<r><a><b/></a></r>", Limits(30, 2))
+  assert rejected("\u{FEFF}<r/>", Limits(6, 1))
+}
+
+@test
+fn input_size_precedes_lexing() {
+  message = {
+    _ = Lib.parse_with_limits("<r>\u{1}</r>", Limits(4, 1))
+    ""
+  } escape {
+    SyntaxError(reason, _) -> reason
+  }
+  assert message == "XML input exceeds byte limit"
+}

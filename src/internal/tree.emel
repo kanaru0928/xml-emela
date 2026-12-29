@@ -1,0 +1,81 @@
+import Internal.Parser.{Cursor, InvalidSyntax, StartTag, EndTag, Content, Ignored, EndDocument}
+import Std.Map.{Map}
+
+pub type Tag[K](name: K, attributes: Map[K, String], scope: Map[String, String])
+
+pub type Builder[K, N, E](
+  open: fn(String, Map[String, String], Map[String, String], Int) -> Tag[K] fails InvalidSyntax,
+  element: fn(K, Map[K, String], List[N]) -> E,
+  child: fn(E) -> N,
+  text: fn(String) -> N,
+)
+
+# End tags must match the literal spelling even when two prefixes map to the same URI.
+type Frame[K, N](key: String, tag: Tag[K], children: List[N])
+
+fn add[K, N](parent: Frame[K, N], node: N) -> Frame[K, N] {
+  Frame(children: [node, ..parent.children], ..parent)
+}
+
+fn attach[K, N, E](
+  builder: Builder[K, N, E],
+  frame: Frame[K, N],
+  parents: List[Frame[K, N]],
+) -> (List[Frame[K, N]], Option[E]) {
+  element = builder.element(frame.tag.name, frame.tag.attributes, List.reverse(frame.children))
+  parents match {
+    []               -> ([], Some(element))
+    [parent, ..more] -> ([add(parent, builder.child(element)), ..more], None)
+  }
+}
+
+fn document[K, N, E](
+  builder: Builder[K, N, E],
+  cursor: Cursor,
+  stack: List[Frame[K, N]],
+  root: Option[E],
+) -> E fails InvalidSyntax {
+  (event, position, rest) = Parser.next(cursor, outside_root: List.is_empty(stack))
+  event match {
+    EndDocument -> stack match {
+      [top, ..] -> fail InvalidSyntax("missing </#{top.key}>", position)
+      []        -> Option.or_fail(root, InvalidSyntax("missing root", position))
+    }
+    Ignored -> document(builder, rest, stack, root)
+    Content(value) -> stack match {
+      []               -> fail InvalidSyntax("text outside root", position)
+      [top, ..parents] -> document(builder, rest, [add(top, builder.text(value)), ..parents], root)
+    }
+    StartTag(key, attrs, empty) -> root match {
+      Some(_) -> fail InvalidSyntax("unexpected markup after root", position)
+      None -> {
+        scope = stack match {
+          []           -> Map.empty()
+          [parent, ..] -> parent.tag.scope
+        }
+        frame = Frame(key, builder.open(key, attrs, scope, position), [])
+        if empty {
+          (open, result) = attach(builder, frame, stack)
+          document(builder, rest, open, result)
+        } else {
+          document(builder, rest, [frame, ..stack], None)
+        }
+      }
+    }
+    EndTag(key, offset) -> stack match {
+      [] -> fail InvalidSyntax("unexpected </#{key}>", offset)
+      [top, ..] where key != top.key -> fail InvalidSyntax(
+        "expected </#{top.key}>, found </#{key}>",
+        offset,
+      )
+      [top, ..parents] -> {
+        (open, result) = attach(builder, top, parents)
+        document(builder, rest, open, result)
+      }
+    }
+  }
+}
+
+pub fn read[K, N, E](cursor: Cursor, builder: Builder[K, N, E]) -> E fails InvalidSyntax {
+  document(builder, cursor, [], None)
+}

@@ -17,3 +17,12 @@ fn duplicate_attributes_are_separate_tokens() {
   (last, _) = Lexer.next(end, Body)
   assert last == Eof
 }
+
+@test
+fn namespace_name_parts() {
+  pattern = Lexer.name_pattern()
+  assert Lexer.valid_ncname(pattern, "本\u{300}")
+  List.each(["", "1x", "a:b", "a ", "a\n", "\u{300}x"], |name| {
+    assert !Lexer.valid_ncname(pattern, name)
+  })
+}

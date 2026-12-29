@@ -1,0 +1,17 @@
+import Lib.{Limits, Name, ResolvedElement, ResolvedText}
+import Std.Map
+
+@test
+fn write_item() {
+  limits = Limits(max_bytes: 16 * 1024 * 1024, max_depth: 128)
+  item = ResolvedElement(
+    name: Name("urn:shop", "Item"),
+    attributes: Map.from_list([(Name("", "key"), "a&b")]),
+    children: [ResolvedText("x<y")],
+  )
+  xml = Lib.write(item, limits)
+  assert xml == "<ns1:Item xmlns:ns1=\"urn:shop\" key=\"a&amp;b\">x&lt;y</ns1:Item>"
+  root = Lib.parse_resolved(xml, limits)
+  assert root.name == Name("urn:shop", "Item")
+  assert Map.get(root.attributes, Name("", "key")) == Some("a&b")
+}

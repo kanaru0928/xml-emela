@@ -19,7 +19,7 @@ import Internal.Lexer.{
   Eof,
 }
 import Std.Map.{Map}
-import RegexEmela
+import RegexEmela.{Pattern}
 
 pub error InvalidSyntax(message: String, offset: Int)
 
@@ -124,8 +124,12 @@ fn initialize(source: String) -> Input fails LexError | InvalidSyntax {
   }
 }
 
-fn event(i: Input) -> (Event, Input) fails LexError | InvalidSyntax {
+fn event(i: Input, remaining_depth: Int) -> (Event, Input) fails LexError | InvalidSyntax {
   Lexer.next(i, Body) match {
+    (OpenTag, _) where remaining_depth <= 0 -> fail InvalidSyntax(
+      "XML exceeds depth limit",
+      i.offset,
+    )
     (OpenTag, start) -> {
       (key, after) = name(start)
       attributes(after, key, Map.empty())
@@ -146,18 +150,38 @@ fn event(i: Input) -> (Event, Input) fails LexError | InvalidSyntax {
   }
 }
 
-pub opaque type Cursor(input: Input)
+pub opaque type Cursor(input: Input, remaining_depth: Int)
 
 pub fn start(source: String) -> Cursor fails InvalidSyntax {
-  Cursor(initialize(source)) escape {
+  initialize_cursor(source, 2147483647)
+}
+
+pub fn start_limited(source: String, max_bytes: Int, max_depth: Int) -> Cursor fails InvalidSyntax {
+  if String.byte_size(source) > max_bytes {
+    fail InvalidSyntax("XML input exceeds byte limit", 0)
+  }
+  initialize_cursor(source, max_depth)
+}
+
+pub fn name_pattern(cursor: Cursor) -> Pattern {
+  cursor.input.name_pattern
+}
+
+fn initialize_cursor(source: String, max_depth: Int) -> Cursor fails InvalidSyntax {
+  Cursor(initialize(source), max_depth) escape {
     LexError(message, offset) -> fail InvalidSyntax(message, offset)
   }
 }
 
 pub fn next(cursor: Cursor, outside_root: Bool) -> (Event, Int, Cursor) fails InvalidSyntax {
   input = if outside_root { Lexer.skip_space(cursor.input) } else { cursor.input }
-  (item, rest) = event(input) escape {
+  (item, rest) = event(input, cursor.remaining_depth) escape {
     LexError(message, offset) -> fail InvalidSyntax(message, offset)
   }
-  (item, input.offset, Cursor(rest))
+  remaining = item match {
+    StartTag(_, _, False)          -> cursor.remaining_depth - 1
+    EndTag(..) where !outside_root -> cursor.remaining_depth + 1
+    _                              -> cursor.remaining_depth
+  }
+  (item, input.offset, Cursor(rest, remaining))
 }

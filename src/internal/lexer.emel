@@ -29,7 +29,7 @@ fn advance(input: Input, chars: List[String], count: Int) -> Input {
   Input(chars:, offset: input.offset + count, ..input)
 }
 
-fn valid(n: Int) -> Bool {
+pub fn valid(n: Int) -> Bool {
   (
     n == 9
       || n == 10
@@ -62,7 +62,7 @@ fn compile(source: String) -> Pattern {
 }
 
 # XML 1.0 (Fifth Edition), NameStartChar and NameChar.
-fn name_pattern() -> Pattern {
+pub fn name_pattern() -> Pattern {
   first = String.concat(
     [
       ":A-Z_a-z\u{C0}-\u{D6}\u{D8}-\u{F6}\u{F8}-\u{2FF}",
@@ -73,6 +73,10 @@ fn name_pattern() -> Pattern {
   )
   extra = ".0-9\u{B7}\u{300}-\u{36F}\u{203F}-\u{2040}-"
   compile("^[#{first}][#{first}#{extra}]*")
+}
+
+pub fn valid_ncname(pattern: Pattern, value: String) -> Bool {
+  !String.contains(value, ":") && RegexEmela.full_match(pattern, value)
 }
 
 fn name(i: Input, acc: List[String]) -> (String, Input) fails LexError {

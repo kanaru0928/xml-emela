@@ -1,0 +1,88 @@
+import Internal.Lexer
+import Internal.Namespace.{XML, XMLNS}
+import RegexEmela.{Pattern}
+import Std.Map.{Map}
+
+pub error InvalidOutput(message: String)
+
+pub opaque type Output(remaining: Int, parts: List[String])
+
+pub fn start(max_bytes: Int) -> Output {
+  Output(max_bytes, [])
+}
+
+pub fn finish(out: Output) -> String {
+  String.concat(List.reverse(out.parts))
+}
+
+pub fn append(out: Output, part: String) -> Output fails InvalidOutput {
+  size = String.byte_size(part)
+  if size > out.remaining {
+    fail InvalidOutput("XML output exceeds byte limit")
+  } else {
+    Output(out.remaining - size, [part, ..out.parts])
+  }
+}
+
+pub fn escaped(out: Output, value: String, attribute: Bool) -> Output fails InvalidOutput {
+  # Escaping never shrinks a value. Reject oversized input before splitting it.
+  if String.byte_size(value) > out.remaining {
+    fail InvalidOutput("XML output exceeds byte limit")
+  }
+  List.fold(String.code_points(value), out, |acc, n| {
+    part = n match {
+      38                     -> "&amp;"
+      60                     -> "&lt;"
+      62                     -> "&gt;"
+      34 where attribute     -> "&quot;"
+      # Preserve whitespace across XML line ending and attribute normalization.
+      13                     -> "&#13;"
+      10 where attribute     -> "&#10;"
+      9 where attribute      -> "&#9;"
+      _ where Lexer.valid(n) -> String.from_code_point(n) |> Option.or("")
+      _                      -> fail InvalidOutput("invalid XML character")
+    }
+    append(acc, part)
+  })
+}
+
+fn attribute(out: Output, key: String, value: String) -> Output fails InvalidOutput {
+  append(out, " #{key}=\"") |> escaped(value, True) |> append("\"")
+}
+
+# The writer maps URIs to prefixes, the inverse of a reader's scope.
+pub fn qualified(
+  out: Output,
+  pattern: Pattern,
+  scope: Map[String, String],
+  uri: String,
+  local: String,
+  value: Option[String],
+) -> (Output, Map[String, String], String) fails InvalidOutput {
+  if (
+    !Lexer.valid_ncname(pattern, local)
+      || uri == XMLNS
+      || (Option.is_some(value) && uri == "" && local == "xmlns")
+  ) {
+    fail InvalidOutput("invalid XML name #{local}")
+  }
+  (key, declaration) = uri match {
+    ""                 -> (local, None)
+    _ where uri == XML -> ("xml:#{local}", None)
+    _ -> Map.get(scope, uri) match {
+      Some(prefix) -> ("#{prefix}:#{local}", None)
+      None -> {
+        prefix = "ns#{Map.size(scope) + 1}"
+        ("#{prefix}:#{local}", Some(prefix))
+      }
+    }
+  }
+  next = value match {
+    None       -> append(out, "<") |> append(key)
+    Some(text) -> attribute(out, key, text)
+  }
+  declaration match {
+    None         -> (next, scope, key)
+    Some(prefix) -> (attribute(next, "xmlns:#{prefix}", uri), Map.insert(scope, uri, prefix), key)
+  }
+}
