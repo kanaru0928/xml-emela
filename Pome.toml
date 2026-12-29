@@ -1,6 +1,6 @@
 [pome]
 name = "github.com/kanaru0928/xml-emela"
-version = "0.1.0"
+version = "0.2.1"
 emela = "0.29.2"
 
 [dependencies]
